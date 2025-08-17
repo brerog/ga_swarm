@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Swarm GA Demo (Canvas)</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font-family: system-ui, sans-serif; background:#0b0f14; color:#e7edf4;}
+  header { padding: 12px 16px; border-bottom: 1px solid #1b2633;}
+  main { display: grid; grid-template-columns: 1fr 340px; gap: 12px; padding: 12px;}
+  #stage { display:block; background:#0e1520; border:1px solid #1b2633; border-radius: 10px; }
+  .panel { background:#0e1520; border:1px solid #1b2633; border-radius: 10px; padding:12px; position:sticky; top:12px; height: fit-content;}
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:8px 0;}
+  button { background:#1a2a3a; border:1px solid #2b3d52; color:#e7edf4; border-radius:10px; padding:8px 10px; cursor:pointer;}
+  button:disabled { opacity:.6; cursor:not-allowed;}
+  .pill { background:#0b1522; border:1px solid #1e3146; padding:4px 8px; border-radius:999px; font-size:12px;}
+  .small { font-size:12px; opacity:.9; }
+  .grid { display:grid; grid-template-columns: 1fr 1fr; gap:8px; }
+  input[type="range"] { width: 100%; }
+  code { background:#0b1522; padding:2px 6px; border-radius: 6px; border:1px solid #1b2633;}
+  a { color:#9dd1ff; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Swarm Intelligence + Genetic Algorithm (Canvas Demo)</h1>
+    <div class="small">Agents evolve weights for <em>food seeking, cohesion, separation, alignment</em>, plus noise/vision/speed. Fitness = food collected in a generation.</div>
+  </header>
+
+  <main>
+    <canvas id="stage" width="900" height="600"></canvas>
+
+    <div class="panel">
+      <div class="row">
+        <button id="btnStart">Start</button>
+        <button id="btnPause">Pause</button>
+        <button id="btnStepGen">Evolve Now</button>
+        <button id="btnReset">Reset</button>
+      </div>
+
+      <div class="row">
+        <span class="pill">Generation: <b id="lblGen">0</b></span>
+        <span class="pill">Time: <b id="lblTicks">0</b> / <span id="lblGenTicks">1200</span></span>
+      </div>
+
+      <div class="grid">
+        <div>
+          <div class="small">Population</div>
+          <input id="popSize" type="range" min="20" max="120" step="5" value="60">
+          <div><b id="lblPop">60</b></div>
+        </div>
+        <div>
+          <div class="small">Food Count</div>
+          <input id="foodCount" type="range" min="20" max="150" step="5" value="70">
+          <div><b id="lblFood">70</b></div>
+        </div>
+        <div>
+          <div class="small">Gen Duration (ticks ~ frames)</div>
+          <input id="genTicks" type="range" min="300" max="2400" step="60" value="1200">
+          <div><b id="lblGenTicks2">1200</b></div>
+        </div>
+        <div>
+          <div class="small">Mutation Rate</div>
+          <input id="mutRate" type="range" min="0" max="0.3" step="0.01" value="0.07">
+          <div><b id="lblMut">0.07</b></div>
+        </div>
+      </div>
+
+      <hr style="border-color:#1b2633">
+
+      <div class="small">
+        <b>What’s happening?</b>
+        <ul>
+          <li>Each agent has a “DNA” vector: <code>[food, cohesion, separation, alignment, noise, vision, speed]</code>.</li>
+          <li>Every frame it sums forces from these behaviors and moves.</li>
+          <li>When an agent touches food, it collects it (fitness +1) and that food respawns elsewhere.</li>
+          <li>At the end of a generation, we select parents by fitness (roulette), apply crossover + mutation, and spawn the next population.</li>
+        </ul>
+      </div>
+    </div>
+  </main>
+
+<script>
+/* ===========================
+   High-level flow (read this first)
+   ---------------------------
+   - We simulate a "generation" for N ticks.
+   - Agents move using steering forces affected by their DNA weights.
+   - Fitness = food collected.
+   - When the timer ends, we evolve a new population via selection+crossover+mutation.
+   =========================== */
+
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+
+const ui = {
+  start: document.getElementById('btnStart'),
+  pause: document.getElementById('btnPause'),
+  stepGen: document.getElementById('btnStepGen'),
+  reset: document.getElementById('btnReset'),
+  lblGen: document.getElementById('lblGen'),
+  lblTicks: document.getElementById('lblTicks'),
+  lblGenTicks: document.getElementById('lblGenTicks'),
+  lblGenTicks2: document.getElementById('lblGenTicks2'),
+  popSize: document.getElementById('popSize'),
+  lblPop: document.getElementById('lblPop'),
+  foodCount: document.getElementById('foodCount'),
+  lblFood: document.getElementById('lblFood'),
+  genTicks: document.getElementById('genTicks'),
+  mutRate: document.getElementById('mutRate'),
+  lblMut: document.getElementById('lblMut'),
+};
+
+const W = canvas.width, H = canvas.height;
+const TWO_PI = Math.PI * 2;
+let running = false;
+
+let params = {
+  population: parseInt(ui.popSize.value, 10),
+  foodCount: parseInt(ui.foodCount.value, 10),
+  generationTicks: parseInt(ui.genTicks.value, 10),
+  mutationRate: parseFloat(ui.mutRate.value),
+};
+
+ui.lblPop.textContent = params.population;
+ui.lblFood.textContent = params.foodCount;
+ui.lblGenTicks.textContent = params.generationTicks;
+ui.lblGenTicks2.textContent = params.generationTicks;
+ui.lblMut.textContent = params.mutationRate.toFixed(2);
+
+// --- Simple RNG helpers
+const rand = (min, max) => Math.random() * (max - min) + min;
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a,b,t) => a + (b-a)*t;
+
+// --- Vector helpers kept tiny for readability
+function vec(x=0,y=0){ return {x,y}; }
+function add(a,b){ a.x+=b.x; a.y+=b.y; return a; }
+function sub(a,b){ return {x:a.x-b.x, y:a.y-b.y}; }
+function mul(a,s){ a.x*=s; a.y*=s; return a; }
+function len(v){ return Math.hypot(v.x,v.y); }
+function norm(v){ const l=len(v)||1; return {x:v.x/l, y:v.y/l}; }
+function limit(v,max){ const l=len(v); if(l>max){ v.x=v.x/l*max; v.y=v.y/l*max; } return v; }
+
+// ----- DNA (the "genome") -----
+// [0] foodWeight        (0..2)
+// [1] cohesionWeight    (0..2)
+// [2] separationWeight  (0..3)
+// [3] alignmentWeight   (0..2)
+// [4] noiseWeight       (0..1.5)
+// [5] vision            (40..160)
+// [6] maxSpeed          (1..3)
+function randomDNA(){
+  return [
+    rand(0,2),  // food
+    rand(0,2),  // cohesion
+    rand(0,3),  // separation
+    rand(0,2),  // alignment
+    rand(0,1.5),// noise
+    rand(40,160), // vision
+    rand(1,3),   // maxSpeed
+  ];
+}
+
+function clampDNA(g){
+  g[0]=clamp(g[0],0,2);
+  g[1]=clamp(g[1],0,2);
+  g[2]=clamp(g[2],0,3);
+  g[3]=clamp(g[3],0,2);
+  g[4]=clamp(g[4],0,1.5);
+  g[5]=clamp(g[5],40,160);
+  g[6]=clamp(g[6],1,3);
+  return g;
+}
+
+// Single-point crossover: mix two parents into a child
+function crossover(a,b){
+  const cut = Math.floor(Math.random()*a.length);
+  const child = a.slice(0,cut).concat(b.slice(cut));
+  return child;
+}
+
+// Mutation: perturb each gene with some probability
+function mutate(g, rate){
+  for(let i=0;i<g.length;i++){
+    if(Math.random()<rate){
+      const jitter = (Math.random()*2-1) * [0.4,0.4,0.6,0.4,0.3,20,0.6][i];
+      g[i] += jitter;
+    }
+  }
+  return clampDNA(g);
+}
+
+// ----- Agent -----
+class Agent{
+  constructor(dna, x=rand(0,W), y=rand(0,H)){
+    this.pos = vec(x,y);
+    this.vel = vec(rand(-1,1), rand(-1,1));
+    this.acc = vec(0,0);
+    this.dna = dna || randomDNA();
+    this.fitness = 0;       // foods collected
+    this.id = Math.random().toString(36).slice(2,8);
+  }
+
+  // compute steering from neighbors + food
+  update(agents, foods){
+    const [wFood,wCoh,wSep,wAli,wNoise,vision,maxSpeed] = this.dna;
+
+    // find neighbors & nearby food
+    let neighbors = [];
+    let nearestFood = null;
+    let nearestDist = Infinity;
+
+    for(const a of agents){
+      if(a===this) continue;
+      const d = Math.hypot(a.pos.x-this.pos.x, a.pos.y-this.pos.y);
+      if(d < vision) neighbors.push({a,d});
+    }
+
+    for(const f of foods){
+      const d = Math.hypot(f.x-this.pos.x, f.y-this.pos.y);
+      if(d < nearestDist){ nearestDist = d; nearestFood = f; }
+    }
+
+    // --- steering forces
+    let steer = vec(0,0);
+
+    // Seek food (toward nearest food)
+    if(nearestFood){
+      const desired = norm(sub(nearestFood, this.pos));
+      add(steer, mul(desired, wFood));
+    }
+
+    // Cohesion: move toward center of mass of neighbors
+    if(neighbors.length>0){
+      let center = vec(0,0);
+      let avgVel = vec(0,0);
+      let sep = vec(0,0);
+
+      for(const {a,d} of neighbors){
+        add(center, a.pos);
+        add(avgVel, a.vel);
+        // Separation: push away stronger when too close
+        if(d<20){
+          const away = norm(sub(this.pos,a.pos));
+          add(sep, mul(away, (20-d)/20));
+        }
+      }
+      mul(center, 1/neighbors.length);
+      mul(avgVel, 1/neighbors.length);
+
+      add(steer, mul(norm(sub(center, this.pos)), wCoh));   // cohesion
+      add(steer, mul(norm(avgVel), wAli));                  // alignment
+      add(steer, mul(sep, wSep));                           // separation
+    }
+
+    // Noise: random exploration
+    add(steer, mul(norm(vec(Math.random()-0.5, Math.random()-0.5)), wNoise));
+
+    // Integrate motion
+    add(this.acc, steer);
+    add(this.vel, this.acc);
+    limit(this.vel, maxSpeed);
+    add(this.pos, this.vel);
+    this.acc.x = this.acc.y = 0;
+
+    // Wrap around edges (torus world)
+    if(this.pos.x<0) this.pos.x+=W; if(this.pos.x>=W) this.pos.x-=W;
+    if(this.pos.y<0) this.pos.y+=H; if(this.pos.y>=H) this.pos.y-=H;
+
+    // Eat food
+    for(const f of foods){
+      const d = Math.hypot(f.x-this.pos.x, f.y-this.pos.y);
+      if(d<6){ // "touch"
+        this.fitness += 1;
+        // respawn food elsewhere
+        f.x = rand(10,W-10); f.y = rand(10,H-10);
+      }
+    }
+  }
+
+  draw(ctx){
+    const angle = Math.atan2(this.vel.y, this.vel.x);
+    ctx.save();
+    ctx.translate(this.pos.x, this.pos.y);
+    ctx.rotate(angle);
+    // body
+    ctx.beginPath();
+    ctx.moveTo(8,0); ctx.lineTo(-6,4); ctx.lineTo(-6,-4); ctx.closePath();
+    ctx.fillStyle = "#81b3ff";
+    ctx.fill();
+    // faint vision (optional: comment out for performance)
+    // ctx.globalAlpha = 0.05; ctx.beginPath(); ctx.arc(0,0,this.dna[5],0,TWO_PI); ctx.strokeStyle="#81b3ff"; ctx.stroke(); ctx.globalAlpha=1;
+    ctx.restore();
+  }
+}
+
+// ----- Food -----
+function makeFoods(n){
+  const foods = [];
+  for(let i=0;i<n;i++){
+    foods.push({x:rand(10,W-10), y:rand(10,H-10)});
+  }
+  return foods;
+}
+
+function drawFoods(ctx, foods){
+  ctx.save();
+  for(const f of foods){
+    ctx.beginPath();
+    ctx.arc(f.x,f.y,3,0,TWO_PI);
+    ctx.fillStyle = "#ffc46b";
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// ----- GA population management -----
+let agents = [];
+let foods = [];
+let generation = 0;
+let tick = 0;
+
+function reset(){
+  generation = 0;
+  tick = 0;
+  agents = Array.from({length: params.population}, ()=> new Agent(randomDNA(), rand(0,W), rand(0,H)));
+  foods = makeFoods(params.foodCount);
+  ui.lblGen.textContent = generation.toString();
+  ui.lblTicks.textContent = tick.toString();
+}
+
+function nextGeneration(){
+  // Build selection pool weighted by fitness (roulette)
+  const totalFitness = agents.reduce((s,a)=>s+a.fitness,0) || 1;
+  const pickParent = () => {
+    let r = Math.random()*totalFitness;
+    for(const a of agents){
+      r -= a.fitness;
+      if(r<=0) return a;
+    }
+    return agents[agents.length-1];
+  };
+
+  const newAgents = [];
+  for(let i=0;i<params.population;i++){
+    const p1 = pickParent();
+    const p2 = pickParent();
+    // If everyone sucked (first gen), just random
+    let childDNA;
+    if(totalFitness === 1 && agents.every(a=>a.fitness===0)){
+      childDNA = randomDNA();
+    } else {
+      childDNA = crossover(p1.dna, p2.dna);
+    }
+    childDNA = mutate(childDNA, params.mutationRate);
+    newAgents.push(new Agent(childDNA));
+  }
+
+  agents = newAgents;
+  foods = makeFoods(params.foodCount);
+  generation++;
+  tick = 0;
+  ui.lblGen.textContent = generation.toString();
+}
+
+// ----- Main loop -----
+function drawHUD(){
+  // faint grid
+  ctx.save();
+  ctx.strokeStyle = "#122033";
+  ctx.lineWidth = 1;
+  for(let x=0;x<=W;x+=50){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+  for(let y=0;y<=H;y+=50){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+  ctx.restore();
+}
+
+function loop(){
+  if(!running) return;
+
+  ctx.clearRect(0,0,W,H);
+  drawHUD();
+  drawFoods(ctx, foods);
+
+  // Update agents
+  for(const a of agents) a.update(agents, foods);
+  // Draw agents
+  for(const a of agents) a.draw(ctx);
+
+  // UI
+  tick++;
+  ui.lblTicks.textContent = tick.toString();
+
+  if(tick >= params.generationTicks){
+    nextGeneration();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// ----- UI wiring -----
+ui.start.onclick = ()=>{
+  if(!running){
+    running = true;
+    requestAnimationFrame(loop);
+  }
+};
+ui.pause.onclick = ()=>{ running = false; };
+ui.stepGen.onclick = ()=>{
+  running = false;
+  nextGeneration();
+  ctx.clearRect(0,0,W,H);
+  drawHUD(); drawFoods(ctx, foods);
+  for(const a of agents) a.draw(ctx);
+};
+ui.reset.onclick = ()=>{
+  running = false;
+  reset();
+  ctx.clearRect(0,0,W,H);
+  drawHUD(); drawFoods(ctx, foods);
+  for(const a of agents) a.draw(ctx);
+};
+
+ui.popSize.oninput = e => { params.population = parseInt(e.target.value,10); ui.lblPop.textContent = params.population; };
+ui.foodCount.oninput = e => { params.foodCount = parseInt(e.target.value,10); ui.lblFood.textContent = params.foodCount; };
+ui.genTicks.oninput = e => { params.generationTicks = parseInt(e.target.value,10); ui.lblGenTicks.textContent = e.target.value; ui.lblGenTicks2.textContent = e.target.value; };
+ui.mutRate.oninput = e => { params.mutationRate = parseFloat(e.target.value); ui.lblMut.textContent = params.mutationRate.toFixed(2); };
+
+// Boot
+reset();
+ctx.clearRect(0,0,W,H);
+drawHUD(); drawFoods(ctx, foods);
+for(const a of agents) a.draw(ctx);
+
+// Optional: expose a few helpers in console for your narration
+window.__peekTopAgents = (k=5)=>{
+  const sorted = [...agents].sort((a,b)=>b.fitness-a.fitness).slice(0,k);
+  return sorted.map(a=>({fitness:a.fitness, dna:a.dna.map(v=>+v.toFixed(2))}));
+};
+</script>
+</body>
+</html>
